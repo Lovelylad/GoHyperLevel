@@ -14,7 +14,7 @@ FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-bookworm-slim AS build
 WORKDIR /app
 ENV CI=true
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+RUN --mount=type=cache,id=hyperlevel-npm,target=/root/.npm npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build \
  && node scripts/check-licenses.mjs --texts dist-web/THIRD_PARTY_LICENSES.txt \
@@ -45,7 +45,6 @@ COPY --from=build /app/README.md /app/README.de.md /app/LICENSE /app/NOTICE /app
 COPY --from=build /app/scripts/docker-start.mjs ./docker-start.mjs
 # Local bridge for the AI agent (downloaded from /api/agent/bridge/script)
 COPY --from=build /app/bridge ./bridge
-VOLUME /data
 EXPOSE 4700
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4700)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
