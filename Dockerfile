@@ -14,7 +14,7 @@ FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-bookworm-slim AS build
 WORKDIR /app
 ENV CI=true
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,id=hyperlevel-npm,target=/root/.npm npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build \
  && node scripts/check-licenses.mjs --texts dist-web/THIRD_PARTY_LICENSES.txt \
