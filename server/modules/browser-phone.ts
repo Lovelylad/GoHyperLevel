@@ -138,7 +138,7 @@ export const browserPhoneModule: Module = {
       if (!loc || app.baseUrl() !== 'https://gohyperlevel-testing.up.railway.app' || bootstrapRunning || ctx.rawBody.length > 2048) throw bad('Telephony provisioning unavailable');
       const { accountSid, authToken, apiKeySid, apiKeySecret } = ctx.body ?? {};
       if (!ACCOUNT_SID.test(accountSid ?? '') || !API_KEY_SID.test(apiKeySid ?? '') ||
-          !/^[A-Za-z0-9]{16,128}$/.test(authToken ?? '') || !/^[A-Za-z0-9]{16,128}$/.test(apiKeySecret ?? '')) {
+          !/^[A-Za-z0-9]{16,128}$/.test(authToken ?? '') || (typeof apiKeySecret !== 'string' || apiKeySecret.length < 16 || apiKeySecret.length > 512 || /[\x00-\x1f\x7f]/.test(apiKeySecret))) {
         throw bad('Invalid telephony credential format');
       }
       const tel = telephonyConfig(app, locId);
