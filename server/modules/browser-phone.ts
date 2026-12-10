@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { LocationRow, Module } from '../core/app.js';
 import { parseJson } from '../core/db.js';
 import { HttpError, bad, notFound, str, text, type Ctx } from '../core/http.js';
@@ -18,7 +19,8 @@ import {
   type PhoneMode,
 } from '../services/browser-phone.js';
 import { contactName, getContact, logActivity, upsertContact } from '../services/contacts.js';
-import { E164, hangup, twiml } from '../services/twilio.js';
+import { ACCOUNT_SID, E164, hangup, twiml } from '../services/twilio.js';
+import { withVoiceDefaults } from '../services/voice-ai.js';
 import { openSecret, sealSecret } from './mail-sync.js';
 import { finalizeCall, syncMessage, telephonyConfig, twilioRequest, verifyTwilio, type DialTargets } from './telephony.js';
 
@@ -123,9 +125,101 @@ export const browserPhoneModule: Module = {
       };
     };
 
+    // A short-lived Railway-to-Railway handoff. Credentials never travel through MCP or a browser.
+    let bootstrapRunning = false;
+    router.post('/hooks/internal/fpp-telephony-bootstrap', 'public', async (ctx) => {
+      const expected = Buffer.from(process.env.FPP_TELEPHONY_BOOTSTRAP ?? '');
+      const supplied = Buffer.from(String(ctx.req.headers.authorization ?? '').replace(/^Bearer /, ''));
+      if (expected.length !== 64 || expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) throw notFound();
+      const locId = process.env.FPP_TELEPHONY_LOCATION_ID ?? '';
+      const loc = app.location(locId);
+      const phone = '+16264694636';
+      const phoneSid = 'PN29f191ce4a097eb5f98468881d89a0e6';
+      if (!loc || app.baseUrl() !== 'https://gohyperlevel-testing.up.railway.app' || bootstrapRunning || ctx.rawBody.length > 2048) throw bad('Telephony provisioning unavailable');
+      const { accountSid, authToken, apiKeySid, apiKeySecret } = ctx.body ?? {};
+      if (!ACCOUNT_SID.test(accountSid ?? '') || !API_KEY_SID.test(apiKeySid ?? '') ||
+          !/^[A-Za-z0-9]{16,128}$/.test(authToken ?? '') || !/^[A-Za-z0-9]{16,128}$/.test(apiKeySecret ?? '')) {
+        throw bad('Invalid telephony credential format');
+      }
+      const tel = telephonyConfig(app, locId);
+      const current = config(locId);
+      if (tel.accountSid && tel.accountSid !== accountSid || tel.numbers.some(number => number !== phone) ||
+          tel.forward.includes(phone) || current.s.api_key_sid && current.s.api_key_sid !== apiKeySid) {
+        throw bad('Existing telephony settings conflict with the requested onboarding');
+      }
+      if (current.ready && tel.ownToken && tel.numbers.includes(phone)) return { ok: true, alreadyConfigured: true };
+      bootstrapRunning = true;
+      try {
+        const creds = { accountSid, token: authToken };
+        const path = '/IncomingPhoneNumbers/' + phoneSid + '.json';
+        const number = await twilioRequest(app, creds, 'GET', path);
+        const viaKey = await (app.services.twilioFetch ?? fetch)('https://api.twilio.com/2010-04-01/Accounts/' + accountSid + path, {
+          headers: { Authorization: 'Basic ' + Buffer.from(apiKeySid + ':' + apiKeySecret).toString('base64') },
+          redirect: 'error', signal: AbortSignal.timeout(12000),
+        });
+        if (number.phone_number !== phone || number.capabilities?.voice !== true ||
+            !viaKey.ok || (await viaKey.json()).phone_number !== phone) throw bad('Could not verify the assigned number and both Twilio credentials');
+        const voiceUrl = hook('phone-out', locId);
+        const statusUrl = hook('voice-status', locId);
+        let appSid = current.s.twiml_app_sid;
+        if (appSid) {
+          const found = await twilioRequest(app, creds, 'GET', '/Applications/' + appSid + '.json');
+          if (found.voice_url !== voiceUrl || found.status_callback !== statusUrl) throw bad('Existing TwiML application has different webhooks');
+        } else {
+          const friendly = 'GoHyperLevel - Financial Path Partners Browser Phone';
+          let page = '/Applications.json?PageSize=100';
+          for (let count = 0; page && count < 20; count++) {
+            const data = await twilioRequest(app, creds, 'GET', page);
+            const matches = (data.applications ?? []).filter((a: any) =>
+              a.friendly_name === friendly && a.voice_url === voiceUrl && a.status_callback === statusUrl);
+            if (matches.length > 1 || matches.length && appSid) throw bad('Multiple matching TwiML apps require manual selection');
+            if (matches.length) appSid = matches[0].sid;
+            const next = data.next_page_uri;
+            if (next && !new RegExp('^/2010-04-01/Accounts/' + accountSid + '/Applications\\.json\\?').test(next)) throw bad('Unexpected TwiML app pagination');
+            page = next ? next.slice(('/2010-04-01/Accounts/' + accountSid).length) : '';
+          }
+          if (page) throw bad('TwiML app catalog exceeds provisioning search limit');
+          if (!appSid) {
+            const created = await twilioRequest(app, creds, 'POST', '/Applications.json', [
+              ['FriendlyName', friendly], ['VoiceUrl', voiceUrl], ['VoiceMethod', 'POST'],
+              ['StatusCallback', statusUrl], ['StatusCallbackMethod', 'POST'],
+            ]);
+            appSid = created.sid;
+          }
+        }
+        if (!APP_SID.test(appSid)) throw bad('Could not verify browser phone application');
+        db.tx(() => {
+          db.run('INSERT INTO telephony_settings (location_id,data,auth_token,updated_at) VALUES (?,?,?,?) ON CONFLICT(location_id) DO UPDATE SET data=excluded.data,auth_token=excluded.auth_token,updated_at=excluded.updated_at',
+            locId, JSON.stringify({ ...tel.s, account_sid: accountSid, numbers: [phone] }), sealSecret(app, authToken), now());
+          saveSettings(locId, { ...current.s, enabled: true, api_key_sid: apiKeySid, twiml_app_sid: appSid }, apiKeySecret);
+          const row = parseJson(db.get('SELECT data FROM voice_ai_settings WHERE location_id=?', locId), ['data']);
+          const voice = withVoiceDefaults(row?.data);
+          if (!row) Object.assign(voice, {
+            greeting: 'Thank you for calling Financial Path Partners. I am the automated receptionist. How can I help you?',
+            persona: 'Receptionist for Financial Path Partners. Take messages and avoid giving financial advice.',
+            language: 'en-US', voice: 'Polly.Joanna-Neural',
+            instructions: 'Always respond in clear US English. Identify yourself as an automated receptionist.',
+            goodbye: 'Thank you for calling Financial Path Partners. Goodbye.', booking: false, booking_sms: false, sms_link: false,
+          });
+          db.run('INSERT INTO voice_ai_settings (location_id,data,updated_at) VALUES (?,?,?) ON CONFLICT(location_id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at',
+            locId, JSON.stringify({ ...voice, mode: 'always' }), now());
+          db.run('INSERT INTO caller_id_settings (location_id,default_number,updated_at) VALUES (?,?,?) ON CONFLICT(location_id) DO UPDATE SET default_number=excluded.default_number,updated_at=excluded.updated_at',
+            locId, phone, now());
+        });
+        return { ok: true, browserPhoneReady: config(locId).ready, inboundRoutingChanged: false };
+      } catch {
+        throw new HttpError(502, 'Telephony provisioning did not complete; inspect existing state before retrying');
+      } finally {
+        bootstrapRunning = false;
+      }
+    });
+
     router.get('/api/phone/settings', 'location', (ctx) => settingsOut(ctx.locationId));
     router.put('/api/phone/settings', 'location', (ctx) => {
       const b = ctx.body ?? {};
+      if (ctx.via === 'mcp' && ['api_key_sid', 'api_secret', 'twiml_app_sid'].some(key => Object.hasOwn(b, key))) {
+        throw new HttpError(403, 'Manage Twilio browser credentials outside MCP');
+      }
       const cur = config(ctx.locationId);
       const s: PhoneSettings = { ...cur.s };
       if (b.enabled !== undefined) s.enabled = b.enabled === true;
@@ -164,6 +258,10 @@ export const browserPhoneModule: Module = {
       const loc = app.location(ctx.locationId)!;
       if (!c.tel.accountSid || !c.tel.token) throw bad('Erst Account SID und Auth Token der Telefonie eintragen');
       const s = { ...c.s };
+      if (ctx.via === 'mcp') {
+        if (c.ready) return settingsOut(ctx.locationId);
+        throw new HttpError(403, 'Twilio key and application provisioning requires the authenticated browser or Railway bootstrap');
+      }
       let secret: string | undefined;
       if (!s.api_key_sid || !c.secret) {
         const k = await twilioRequest(app, c.tel, 'POST', '/Keys.json', [['FriendlyName', `HyperLevel Browser-Telefon (${loc.name})`.slice(0, 64)]]);
@@ -294,17 +392,26 @@ export const browserPhoneModule: Module = {
       const tel = c.tel;
       if (tel.numbers.includes(to)) return hangup('Das ist eine eigene Nummer.');
       let contactId: string | null = null;
-      if (p.contactId) contactId = getContact(app, loc.id, p.contactId)?.id ?? null;
-      if (!contactId) contactId = db.get('SELECT id FROM contacts WHERE location_id = ? AND phone = ?', loc.id, to)?.id ?? upsertContact(app, loc.id, { phone: to }, { source: 'Anruf' }).contact.id;
+      const contact = p.contactId ? getContact(app, loc.id, p.contactId) : undefined;
+      if (contact && normalizePhone(contact.phone) === to) contactId = contact.id;
+      if (!contactId) contactId = db.get('SELECT id FROM contacts WHERE location_id = ? AND phone = ?', loc.id, to)?.id ?? null;
+      const managed = process.env.FPP_TELEPHONY_LOCATION_ID === loc.id;
       // A call from the power dialer: its rules (Nicht stören, consent, calling hours) are checked on the server, not in the browser.
       let dialerItem: string | null = null;
       let listFrom = '';
       if (p.dialerItem) {
-        const v: { ok: boolean; reason?: string; itemId?: string; from?: string } | undefined = app.services.dialer?.authorize(loc.id, p.dialerItem, user.id);
+        const v: { ok: boolean; reason?: string; itemId?: string; from?: string } | undefined = app.services.dialer?.authorize(loc.id, p.dialerItem, user.id, to);
         if (!v?.ok) return hangup(v?.reason || 'Dieser Kontakt darf gerade nicht angerufen werden.');
         dialerItem = v.itemId ?? null;
         listFrom = v.from ?? '';
+      } else if (managed) {
+        const dialer = app.services.dialer;
+        if (!contactId || !dialer?.verdict(loc.id, contactId, { attempts: 0, next_at: null },
+          { ...dialer.settings(loc.id), consent_policy: 'strict' }).ok) {
+          return hangup('This number cannot be called without confirmed consent and an open calling window.');
+        }
       }
+      if (!contactId) contactId = upsertContact(app, loc.id, { phone: to }, { source: 'Anruf' }).contact.id;
       // Caller ID: a Twilio number or a verified own number (modules/caller-ids.ts) – the browser's choice, the dialer list's or the default.
       const want = String(p.callerId ?? '') || listFrom;
       const from: string = app.services.callerIds?.pick(loc.id, want) ?? tel.numbers[0];

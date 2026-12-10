@@ -2,7 +2,7 @@ import { smartListById, type ListReader } from '../services/smart-lists.js';
 import type { Module } from '../core/app.js';
 import { parseJson } from '../core/db.js';
 import { HttpError, bad, notFound, num, str, type Ctx } from '../core/http.js';
-import { id, now } from '../core/util.js';
+import { id, normalizePhone, now } from '../core/util.js';
 import { CALL_SID } from '../services/browser-phone.js';
 import { gateDecision } from '../services/consent-model.js';
 import { addTags, contactName, findContacts, getContact, logActivity } from '../services/contacts.js';
@@ -147,7 +147,7 @@ export const dialerModule: Module = {
         dnd: !!c.dnd,
         channelDnd: app.services.channelDnd?.(locationId, c.id, 'phone') ?? '',
         consent,
-        consentPolicy: s.consent_policy,
+        consentPolicy: process.env.FPP_TELEPHONY_LOCATION_ID === locationId ? 'strict' : s.consent_policy,
         attempts: item.attempts,
         maxAttempts: s.max_attempts,
         notBefore: item.next_at ?? '',
@@ -369,9 +369,12 @@ export const dialerModule: Module = {
     });
 
     /** The server's yes or no before a call is placed from the dialer (the browser phone and click-to-call ask it again). */
-    const authorize = (locationId: string, itemId: string, userId: string | null): { ok: boolean; reason?: string; itemId?: string; from?: string } => {
+    const authorize = (locationId: string, itemId: string, userId: string | null, expectedNumber?: string): { ok: boolean; reason?: string; itemId?: string; from?: string } => {
       const item = itemRow(locationId, itemId);
       if (!item) return { ok: false, reason: 'Eintrag der Anrufliste nicht gefunden' };
+      if (expectedNumber && normalizePhone(getContact(app, locationId, item.contact_id)?.phone ?? '') !== expectedNumber) {
+        return { ok: false, reason: 'The destination does not match the authorized dialer contact.' };
+      }
       const l = listRow(locationId, item.list_id);
       if (!l || l.status !== 'active') return { ok: false, reason: 'Die Anrufliste ist nicht aktiv' };
       if (item.status === 'done') return { ok: false, reason: 'Dieser Kontakt ist in der Liste schon abgeschlossen' };

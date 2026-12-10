@@ -27,6 +27,7 @@ import {
 } from '../services/twilio.js';
 import { openSecret, sealSecret } from './mail-sync.js';
 import type { Tool } from './mcp.js';
+import { TELEPHONY_MCP_TOOLS } from '../services/telephony-mcp.js';
 
 /**
  * Telephony over Twilio Voice: click-to-call (your phone rings first, then the contact is bridged),
@@ -532,7 +533,7 @@ export const telephonyModule: Module = {
     const fetcher = (): typeof fetch => app.services.twilioFetch ?? fetch;
     const hook = (name: string, loc: string) => `${app.baseUrl()}/hooks/twilio/${name}/${loc}`;
 
-    app.services.mcpTools = [...(app.services.mcpTools ?? []), ...TOOLS];
+    app.services.mcpTools = [...(app.services.mcpTools ?? []), ...TOOLS, ...TELEPHONY_MCP_TOOLS];
     app.services.workflowTriggers = [...(app.services.workflowTriggers ?? []), ...CALL_TRIGGERS];
     app.services.workflowRecipes = {
       ...(app.services.workflowRecipes ?? {}),
@@ -575,6 +576,9 @@ export const telephonyModule: Module = {
     router.get('/api/telephony/settings', 'location', (ctx) => settingsOut(ctx.locationId));
     router.put('/api/telephony/settings', 'location', (ctx) => {
       const b = ctx.body ?? {};
+      if (ctx.via === 'mcp' && ['account_sid', 'auth_token'].some(key => Object.hasOwn(b, key))) {
+        throw new HttpError(403, 'Manage Twilio credentials outside MCP');
+      }
       const cur = telephonyConfig(app, ctx.locationId);
       const s = cleanSettings(b, cur.s);
       const numbers = s.numbers.length ? s.numbers : cur.numbers;
@@ -604,6 +608,9 @@ export const telephonyModule: Module = {
     });
     router.post('/api/telephony/numbers/:sid/connect', 'location', async (ctx) => {
       if (!NUMBER_SID.test(ctx.params.sid)) throw bad('Nummer unbekannt');
+      if (process.env.FPP_TELEPHONY_LOCATION_ID === ctx.locationId) {
+        throw new HttpError(403, 'Use FPP Twilio Manager browser approval for this location’s inbound number routing');
+      }
       const cfg = telephonyConfig(app, ctx.locationId);
       const j = await twilioApi(cfg, 'POST', `/IncomingPhoneNumbers/${ctx.params.sid}.json`, [
         ['VoiceUrl', hook('voice', ctx.locationId)],
@@ -692,11 +699,17 @@ export const telephonyModule: Module = {
       let dialerItem: string | null = null;
       let listFrom = '';
       if (ctx.body.dialer_item_id) {
-        const verdict: { ok: boolean; reason?: string; itemId?: string; from?: string } | undefined = app.services.dialer?.authorize(ctx.locationId, String(ctx.body.dialer_item_id), ctx.user?.id ?? null);
+        const verdict: { ok: boolean; reason?: string; itemId?: string; from?: string } | undefined = app.services.dialer?.authorize(ctx.locationId, String(ctx.body.dialer_item_id), ctx.user?.id ?? null, to);
         if (!verdict) throw bad('Power-Dialer nicht verfügbar');
         if (!verdict.ok) throw bad(verdict.reason || 'Dieser Kontakt darf gerade nicht angerufen werden');
         dialerItem = verdict.itemId ?? String(ctx.body.dialer_item_id);
         listFrom = verdict.from ?? '';
+      } else if (process.env.FPP_TELEPHONY_LOCATION_ID === ctx.locationId) {
+        const dialer = app.services.dialer;
+        if (!dialer?.verdict(ctx.locationId, contact.id, { attempts: 0, next_at: null },
+          { ...dialer.settings(ctx.locationId), consent_policy: 'strict' }).ok) {
+          throw bad('This number cannot be called without confirmed consent and an open calling window.');
+        }
       }
       // Caller ID: a Twilio number or a verified own number (modules/caller-ids.ts) – asked for, of the dialer list, or the default.
       const want = ctx.body.from ? String(ctx.body.from) : listFrom;

@@ -15,7 +15,7 @@ import { E164, attrs, clientNoun, twiml, xml, type DialClient } from './twilio.j
 export const VOICE_MODES = ['off', 'always', 'after_hours', 'no_answer'] as const;
 export type VoiceMode = (typeof VOICE_MODES)[number];
 
-/** German neural voices Twilio's <Say> offers (Amazon Polly and Google). */
+/** Voices used by the Twilio speech loop. */
 export const VOICES: { id: string; label: string }[] = [
   { id: 'Polly.Vicki-Neural', label: 'Vicki – weiblich (Amazon Polly, neural)' },
   { id: 'Polly.Daniel-Neural', label: 'Daniel – männlich (Amazon Polly, neural)' },
@@ -25,6 +25,7 @@ export const VOICES: { id: string; label: string }[] = [
   { id: 'Google.de-DE-Neural2-D', label: 'Google Neural2 D – männlich' },
   { id: 'Google.de-DE-Wavenet-F', label: 'Google WaveNet F – weiblich' },
   { id: 'Google.de-DE-Wavenet-B', label: 'Google WaveNet B – männlich' },
+  { id: 'Polly.Joanna-Neural', label: 'Joanna – English (US, Amazon Polly)' },
 ];
 export const LANGUAGE = 'de-DE';
 
@@ -108,7 +109,14 @@ export function cleanVoiceSettings(b: any, cur: VoiceAiSettings): VoiceAiSetting
     if (!VOICES.some((v) => v.id === b.voice)) throw bad('Unbekannte Stimme');
     out.voice = b.voice;
   }
-  if (b.language !== undefined && b.language !== LANGUAGE) throw bad('Sprache: nur Deutsch (de-DE)');
+  if (b.language !== undefined && !['de-DE', 'en-US'].includes(b.language)) throw bad('Unbekannte Sprache');
+  if (b.language !== undefined || b.voice !== undefined) {
+    out.language = b.language ?? speechLanguage(out.voice);
+    if (b.voice === undefined && speechLanguage(out.voice) !== out.language) {
+      out.voice = out.language === 'en-US' ? 'Polly.Joanna-Neural' : VOICES[0].id;
+    }
+    if (speechLanguage(out.voice) !== out.language) throw bad('Stimme und Sprache müssen übereinstimmen');
+  }
   if (b.max_minutes !== undefined) out.max_minutes = clampInt(b.max_minutes, 1, 30, 'Höchstdauer (Minuten)');
   if (b.max_turns !== undefined) out.max_turns = clampInt(b.max_turns, 2, 40, 'Höchstzahl Gesprächsrunden');
   if (b.transfer_number !== undefined) {
@@ -136,7 +144,9 @@ export function shouldAnswer(mode: VoiceMode, stage: 'inbound' | 'unanswered', o
 
 // --- TwiML ----------------------------------------------------------------------------------
 
-export const sayWith = (text: string, voice: string) => (text.trim() ? `<Say${attrs({ voice, language: LANGUAGE })}>${xml(text.trim())}</Say>` : '');
+const speechLanguage = (voice: string) => voice === 'Polly.Joanna-Neural' ? 'en-US' : LANGUAGE;
+
+export const sayWith = (text: string, voice: string) => (text.trim() ? `<Say${attrs({ voice, language: speechLanguage(voice) })}>${xml(text.trim())}</Say>` : '');
 
 /**
  * Says the text inside a speech <Gather> (the caller may interrupt it – barge-in) and posts what was
@@ -144,7 +154,7 @@ export const sayWith = (text: string, voice: string) => (text.trim() ? `<Say${at
  */
 export function gatherTwiml(o: { say: string; voice: string; action: string; timeout?: number }): string {
   return twiml(
-    `<Gather${attrs({ input: 'speech', language: LANGUAGE, speechTimeout: 'auto', timeout: o.timeout ?? 6, action: o.action, method: 'POST', actionOnEmptyResult: true, bargeIn: true })}>${sayWith(o.say, o.voice)}</Gather><Redirect method="POST">${xml(o.action)}</Redirect>`,
+    `<Gather${attrs({ input: 'speech', language: speechLanguage(o.voice), speechTimeout: 'auto', timeout: o.timeout ?? 6, action: o.action, method: 'POST', actionOnEmptyResult: true, bargeIn: true })}>${sayWith(o.say, o.voice)}</Gather><Redirect method="POST">${xml(o.action)}</Redirect>`,
   );
 }
 

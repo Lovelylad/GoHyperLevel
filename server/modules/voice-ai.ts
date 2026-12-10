@@ -521,7 +521,9 @@ export const voiceAiModule: Module = {
         pending.delete(ses.id);
         return fallback(loc, s, sessionById(ses.id)!, 'Die KI hat zu lange gebraucht').twiml;
       }
-      return fillerTwiml(n === 1 ? 'Einen Moment bitte.' : 'Ich bin gleich so weit.', s.voice, waitUrl(loc.id, job.turn, n));
+      const filler = s.language === 'en-US' ? (n === 1 ? 'One moment, please.' : 'I will be right with you.') :
+        (n === 1 ? 'Einen Moment bitte.' : 'Ich bin gleich so weit.');
+      return fillerTwiml(filler, s.voice, waitUrl(loc.id, job.turn, n));
     };
 
     /**
